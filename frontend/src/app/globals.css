@@ -1,0 +1,146 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --espresso: #1C0F0A;
+  --chocolate: #2B1810;
+  --cocoa: #3E2418;
+  --milk-choc: #5A3A28;
+  --sand: #E8D5B5;
+  --sand-light: #F4EBDC;
+  --dune: #C9A97A;
+  --caramel: #D98F4E;
+  --terracotta: #B5532E;
+
+  --status-verified: #8FA66B;
+  --status-unverified: #D9A441;
+  --status-violation: #C4553F;
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: var(--espresso);
+  color: var(--sand);
+}
+
+body {
+  min-height: 100vh;
+  background: radial-gradient(ellipse 80% 70% at 50% 20%, var(--chocolate) 0%, var(--espresso) 75%);
+  color: var(--sand);
+  font-family: var(--font-sans), system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+  position: relative;
+}
+
+/* Subtle paper-grain noise overlay (2.5% opacity) */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 40;
+  opacity: 0.026;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E");
+}
+
+/* Visible accessible focus rings in caramel */
+*:focus-visible {
+  outline: 2px solid var(--caramel);
+  outline-offset: 2px;
+}
+
+/* Chocolate & Sand glass panel */
+.cocoa-panel {
+  background-color: rgba(62, 36, 24, 0.78);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(232, 213, 181, 0.12);
+  border-radius: 18px;
+  box-shadow: 0 12px 32px -12px rgba(28, 15, 10, 0.55);
+  transition: border-color 180ms ease, box-shadow 180ms ease, transform 180ms ease;
+}
+
+.cocoa-panel-hover:hover {
+  border-color: rgba(217, 143, 78, 0.55);
+  box-shadow: 0 14px 36px -12px rgba(28, 15, 10, 0.65), 0 0 24px -8px rgba(217, 143, 78, 0.22);
+}
+
+/* Light mode section for How-it-works & Limitations contrast */
+.light-sand-section {
+  background-color: var(--sand-light);
+  color: var(--chocolate);
+  border: 1px solid rgba(90, 58, 40, 0.2);
+  border-radius: 20px;
+}
+
+/* Giant hero headline fill */
+.hero-headline-gradient {
+  background: linear-gradient(180deg, var(--sand-light) 12%, var(--dune) 96%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* Primary pill CTA */
+.cta-caramel-pill {
+  background: linear-gradient(135deg, var(--caramel) 0%, var(--terracotta) 100%);
+  color: var(--espresso);
+  transition: transform 180ms ease, box-shadow 220ms ease, filter 180ms ease;
+}
+
+.cta-caramel-pill:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 0 28px -4px rgba(217, 143, 78, 0.55);
+  filter: brightness(1.04);
+}
+
+@keyframes caramelPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(217, 143, 78, 0.35), 0 10px 26px -10px rgba(181, 83, 46, 0.6);
+  }
+  50% {
+    box-shadow: 0 0 26px 2px rgba(217, 143, 78, 0.45), 0 10px 26px -10px rgba(181, 83, 46, 0.7);
+  }
+}
+
+.cta-pulse {
+  animation: caramelPulse 3.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cta-pulse {
+    animation: none;
+  }
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+/* Trace badge signature */
+.trace-badge {
+  background-color: var(--cocoa);
+  border-left: 3px solid var(--caramel);
+  color: var(--sand);
+}
+
+/* Custom thin warm scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--espresso);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--milk-choc);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--caramel);
+}

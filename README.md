@@ -1,4 +1,4 @@
-# TasteTrip — Personal Travel Memory + Grounded LangGraph Planner
+# TasteTrip: Personal Travel Memory + Grounded LangGraph Planner
 
 TasteTrip is a personal travel-planning agent that combines **structured traveler constraints** (SQLite), **recency-weighted semantic travel memory** (ChromaDB + `all-MiniLM-L6-v2`), and a **bounded 6-step LangGraph tool loop** where weather, distances, and trip budgets are grounded by real deterministic tools rather than LLM guesswork.
 
@@ -10,17 +10,17 @@ TasteTrip is a personal travel-planning agent that combines **structured travele
   - **SQLite (`tastetrip.db`)**: Source of truth for user profiles (`home_city`, `currency`, `daily_budget`, `pace`, `stay_style`, `luggage_style`, `dietary_restrictions`, `dislikes`) and full memory documents.
   - **ChromaDB (`travel_memory`)**: Chunked semantic index (`past_itinerary`, `saved_place`, `packing_list`, `budget_note`, `reflection`) with metadata pushdown filters (`user_id`, `active`, `doc_type`, scalar metadata), list post-filters (`vibe_tags`, `splurge_items`), and bounded recency weighting (`half_life = 365 days`, `w = 0.18`).
 - **5 Validated Pydantic Tools**:
-  1. `search_personal_memory` — filtered semantic retrieval over the user's vault.
-  2. `get_weather_forecast` — Open-Meteo 14-day live forecast or historical monthly climate averages.
-  3. `get_distance_and_travel_time` — Nominatim + OSRM road corridor routing (with Haversine great-circle fallback).
-  4. `calculate_trip_budget` — deterministic multi-category arithmetic (`transport`, `stay`, `food`, `activities`, `buffer`, `limit` check). The LLM never computes final totals.
-  5. `search_travel_web` — DuckDuckGo web search with untrusted tagging & prompt-injection sanitization.
+  1. `search_personal_memory`: filtered semantic retrieval over the user's vault.
+  2. `get_weather_forecast`: Open-Meteo 14-day live forecast or historical monthly climate averages.
+  3. `get_distance_and_travel_time`: Nominatim + OSRM road corridor routing (with Haversine great-circle fallback).
+  4. `calculate_trip_budget`: deterministic multi-category arithmetic (`transport`, `stay`, `food`, `activities`, `buffer`, `limit` check). The LLM never computes final totals.
+  5. `search_travel_web`: DuckDuckGo web search with untrusted tagging and prompt-injection sanitization.
 - **Bounded LangGraph Execution (`max_steps = 6`)**:
-  - `precheck → retrieve → plan → (tool_call → observe)* → draft → verify → respond`
+  - `precheck -> retrieve -> plan -> (tool_call -> observe)* -> draft -> verify -> respond`
   - Deterministic precheck asks one clarifying question when duration or origin is missing (0 LLM tokens).
-  - Canonicalizes `memory:<id>` and `tool:T#` references, drops unknown citations, and discloses dropped refs/limitations.
+  - Canonicalizes `memory:<id>` and `tool:T#` references, drops unknown citations, and discloses dropped refs and limitations.
 - **Chocolate & Sand Next.js Frontend**:
-  - **Demo Mode (Vercel-ready)**: Zero-cost instant replay engine with 6 pre-recorded traces (`Play/Pause`, step-by-step, `0.5x/1x/2x/All`) and `localStorage`-backed Memory Vault & Profile editor seeded with 3 personas (24 memories).
+  - **Demo Mode (Vercel-ready)**: Zero-cost instant replay engine with 6 pre-recorded traces (`Play/Pause`, step-by-step, `0.5x/1x/2x/All`) and `localStorage`-backed Memory Vault and Profile editor seeded with 3 personas (24 memories).
   - **Live Mode**: SSE streaming client (`POST /chat`) and REST CRUD client (`/profile`, `/memories`, `/export`, `/delete-all`).
 
 ---
@@ -38,7 +38,7 @@ TasteTrip/
 │   │   ├── tools/         # 5 Pydantic tools + HTTP cache + injection sanitizer
 │   │   ├── cli.py         # CLI (`plan` and `ask-memory`)
 │   │   └── config.py      # TASTETRIP_* pydantic-settings
-│   ├── data/seed/         # personas.json (aarav, meera, kabir — 24 memories)
+│   ├── data/seed/         # personas.json (aarav, meera, kabir: 24 memories)
 │   └── scripts/           # seed_memory.py
 ├── frontend/              # Next.js 15 App Router UI (Chocolate & Sand design system)
 │   ├── src/app/           # /, /plan, /memory, /profile, /how-it-works, /faq
@@ -91,7 +91,7 @@ Open `http://localhost:3000`. By default (`NEXT_PUBLIC_MODE=demo`), the UI runs 
 
 1. Import the repository in Vercel and set **Root Directory** to `frontend`.
 2. `frontend/vercel.json` automatically configures `NEXT_PUBLIC_MODE=demo` and `framework: nextjs`.
-3. Deploy — all 6 demo traces, persona switching (`Aarav`, `Meera`, `Kabir`), and memory/profile editing work out of the box with zero backend or LLM API cost.
+3. Deploy: all 6 demo traces, persona switching (`Aarav`, `Meera`, `Kabir`), and memory/profile editing work out of the box with zero backend or LLM API cost.
 
 ---
 

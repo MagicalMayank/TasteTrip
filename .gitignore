@@ -1,0 +1,17 @@
+# --- Cache / runtime artifacts ---
+backend/.venv/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+backend/data/chroma/
+backend/data/cache/
+backend/data/*.db
+backend/data/*.db-*
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+.vercel/
+.env
+.env.local
+*.log
+*.tsbuildinfo

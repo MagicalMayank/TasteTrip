@@ -245,3 +245,269 @@ def _budget_claim(
     )
 
 
+# ---------------------------------------------------------------------------
+# constraint checks
+# ---------------------------------------------------------------------------
+def _check_constraints(
+    draft: DraftItinerary,
+    *,
+    profile: UserProfile,
+    hints: RequestHints | None,
+    budget_obs: Mapping[str, Any] | None,
+    limit_source: str,
+    currency: str,
+) -> tuple[list[ConstraintViolation], list[VerificationClaim]]:
+    violations: list[ConstraintViolation] = []
+    satisfied: list[tuple[str, ClaimKind, str, str | None, int | None, int | None]] = []
+
+    def add_violation(rule: str, detail: str, *, hard: bool = True, day: int | None = None, item_index: int | None = None) -> None:
+        violations.append(
+            ConstraintViolation(rule=rule, detail=detail, severity="violation" if hard else "warning", hard=hard, day=day, item_index=item_index)
+        )
+
+    dislikes = {canonicalize_dislike(d) for d in profile.dislikes}
+    earliest_transport: tuple[int, int, int] | None = None
+    road_legs: list[tuple[float, int, int]] = []
+    nightlife_hits: list[tuple[int, int]] = []
+    boat_hits: list[tuple[int, int]] = []
+    trap_hits: list[tuple[int, int]] = []
+    queue_hits: list[tuple[int, int]] = []
+    spicy_hits: list[tuple[int, int]] = []
+    dietary_hits: list[tuple[str, int, int]] = []
+    bag_hits: list[tuple[str, int, int]] = []
+    cold_hits: list[tuple[int, int]] = []
+    activity_counts: dict[int, int] = {}
+
+    for day in draft.days:
+        activity_counts[day.day] = 0
+        for idx, item in enumerate(day.items):
+            text = _text(item)
+            minutes = _parse_time(item.time)
+            if item.category == "transport" and minutes is not None:
+                if earliest_transport is None or minutes < earliest_transport[0]:
+                    earliest_transport = (minutes, day.day, idx)
+            if item.category == "transport" and _ROAD_RE.search(text) and not _TRAIN_RE.search(text) and not _FLIGHT_RE.search(text):
+                hours = [float(x) for x in _HOURS_RE.findall(text)]
+                if hours:
+                    road_legs.append((max(hours), day.day, idx))
+            if item.category in ("activity", "food", "other"):
+                activity_counts[day.day] += 1
+            if _has_any(text, _NIGHTLIFE_WORDS):
+                nightlife_hits.append((day.day, idx))
+            if _has_any(text, _BOAT_WORDS):
+                boat_hits.append((day.day, idx))
+            if _has_any(text, _TRAP_WORDS):
+                trap_hits.append((day.day, idx))
+            if _has_any(text, _QUEUE_WORDS):
+                queue_hits.append((day.day, idx))
+            if _has_any(text, _SPICY_WORDS):
+                spicy_hits.append((day.day, idx))
+            if _has_any(text, _CHECKED_BAG_WORDS):
+                bag_hits.append(("checked luggage", day.day, idx))
+            if item.category == "food":
+                for restriction in profile.dietary_restrictions:
+                    rule = restriction.lower()
+                    hit = None
+                    if rule == "vegetarian":
+                        hit = _has_any(text, _MEAT_WORDS)
+                    elif rule == "vegan":
+                        hit = _has_any(text, _MEAT_WORDS) or _has_any(text, _DAIRY_WORDS) or _has_any(text, _EGG_WORDS)
+                    elif rule == "jain":
+                        hit = _has_any(text, _MEAT_WORDS) or _has_any(text, _JAIN_WORDS)
+                    elif rule == "halal":
+                        hit = _has_any(text, ("pork", "bacon", "ham"))
+                    elif rule == "gluten-free":
+                        hit = _has_any(text, _GLUTEN_WORDS)
+                    elif rule == "lactose-free":
+                        hit = _has_any(text, _DAIRY_WORDS)
+                    elif rule == "nut-allergy":
+                        hit = _has_any(text, _NUT_WORDS)
+                    elif rule == "seafood-allergy":
+                        hit = _has_any(text, ("fish", "prawn", "shrimp", "crab", "seafood"))
+                    if hit:
+                        dietary_hits.append((restriction, day.day, idx))
+            if "cold-weather" in dislikes:
+                weather = (item.weather_note or "").lower()
+                if re.search(r"(?:^|[\s(])-\s*\d", weather) or "sub-zero" in weather or "below zero" in weather:
+                    cold_hits.append((day.day, idx))
+
+    # ---- early flights / overnight arrivals --------------------------------
+    if "early-flights" in dislikes:
+        # Check every flight/departure leg (not just the earliest transport item,
+        # which might be an acceptable 08:00 train).
+        early_flights: list[tuple[int, int, int]] = []
+        for day in draft.days:
+            for idx, item in enumerate(day.items):
+                text = _text(item)
+                is_flight = bool(_FLIGHT_RE.search(text)) or "flight" in text
+                if item.category != "transport" and not is_flight:
+                    continue
+                if not (is_flight or "depart" in text):
+                    continue
+                minutes = _parse_time(item.time)
+                if minutes is not None and minutes < 9 * 60:
+                    early_flights.append((minutes, day.day, idx))
+        bad = min(early_flights) if early_flights else None
+        if bad:
+            minutes, day_no, idx = bad
+            add_violation(
+                "early_flights",
+                f"Day {day_no} transport leaves at {_fmt_time(minutes)}, before the 09:00 no-early-flights rule.",
+                day=day_no,
+                item_index=idx,
+            )
+        else:
+            evidence = f"earliest departure {_fmt_time(earliest_transport[0])}" if earliest_transport else "no early departures found"
+            satisfied.append(
+                ("No flight departs before 09:00 (early-flights dislike respected)", "other", "Matches the traveler's 'Early flights' dislike.", None, earliest_transport[1] if earliest_transport else None, earliest_transport[2] if earliest_transport else None)
+            )
+
+    # ---- long road drives ---------------------------------------------------
+    if "long-drives" in dislikes:
+        long_legs = [x for x in road_legs if x[0] > 3.0]
+        if long_legs:
+            hours, day_no, idx = max(long_legs)
+            add_violation(
+                "long_drives",
+                f"Day {day_no} has a {hours:g}h road leg, above the 3h long-drives limit.",
+                day=day_no,
+                item_index=idx,
+            )
+        else:
+            satisfied.append(
+                ("No intercity road leg exceeds 3 hours (long-drives dislike respected)", "other", "Matches the traveler's 'Long drives' dislike.", None, None, None)
+            )
+
+    # ---- other dislikes -----------------------------------------------------
+    if "nightlife" in dislikes:
+        if nightlife_hits:
+            day_no, idx = nightlife_hits[0]
+            add_violation("nightlife", f"Day {day_no} includes a nightlife stop.", day=day_no, item_index=idx)
+        else:
+            satisfied.append(("No nightlife stops", "other", "Matches the traveler's 'Nightlife' dislike.", None, None, None))
+    if "boat-rides" in dislikes:
+        if boat_hits:
+            day_no, idx = boat_hits[0]
+            add_violation("boat_rides", f"Day {day_no} includes a boat ride/ferry.", day=day_no, item_index=idx)
+        else:
+            satisfied.append(("No boat rides or ferries", "other", "Matches the traveler's 'Boat rides' dislike.", None, None, None))
+    if "tourist-traps" in dislikes:
+        if trap_hits:
+            day_no, idx = trap_hits[0]
+            add_violation("tourist_traps", f"Day {day_no} includes a packaged/group tour or tourist trap.", day=day_no, item_index=idx)
+        else:
+            satisfied.append(("No packaged tours or tourist traps", "other", "Matches the traveler's 'Tourist traps' dislike.", None, None, None))
+    if "queues" in dislikes:
+        if queue_hits:
+            day_no, idx = queue_hits[0]
+            add_violation("queues", f"Day {day_no} includes a long queue.", day=day_no, item_index=idx)
+        else:
+            satisfied.append(("No long-queue attractions", "other", "Matches the traveler's 'Long queues' dislike.", None, None, None))
+    if "spicy-food" in dislikes:
+        if spicy_hits:
+            day_no, idx = spicy_hits[0]
+            add_violation("spicy_food", f"Day {day_no} suggests very spicy food.", day=day_no, item_index=idx)
+        else:
+            satisfied.append(("Food suggestions stay mild", "other", "Matches the traveler's 'Very spicy food' dislike.", None, None, None))
+    if "cold-weather" in dislikes:
+        if cold_hits:
+            day_no, idx = cold_hits[0]
+            add_violation("cold_weather", f"Day {day_no} has sub-zero weather.", day=day_no, item_index=idx)
+        else:
+            satisfied.append(("No sub-zero conditions", "other", "Matches the traveler's 'Bitter cold' dislike.", None, None, None))
+    if "crowds" in dislikes:
+        # Deterministic proxy: popular sights should be at opening time (<= 10:30).
+        crowded = [
+            (day.day, idx)
+            for day in draft.days
+            for idx, item in enumerate(day.items)
+            if item.category in ("activity", "other")
+            and any(word in _text(item) for word in ("market", "fort", "palace", "temple", "viewpoint", "sunset point"))
+            and _parse_time(item.time) is not None
+            and _parse_time(item.time) > 10 * 60 + 30
+        ]
+        if crowded:
+            day_no, idx = crowded[0]
+            add_violation(
+                "crowds",
+                f"Day {day_no} visits a popular sight after 10:30; the crowds rule asks for an opening-time slot.",
+                hard=False,
+                day=day_no,
+                item_index=idx,
+            )
+        else:
+            satisfied.append(("Popular sights are timed for quiet/opening windows", "opening_hours", "Matches the traveler's 'Crowds' dislike.", None, None, None))
+
+    # ---- dietary ------------------------------------------------------------
+    if profile.dietary_restrictions:
+        if dietary_hits:
+            restriction, day_no, idx = dietary_hits[0]
+            add_violation(
+                "dietary",
+                f"Day {day_no} food conflicts with the {restriction} restriction.",
+                day=day_no,
+                item_index=idx,
+            )
+        else:
+            labels = ", ".join(profile.dietary_restrictions)
+            satisfied.append((f"All dining stops respect dietary restrictions ({labels})", "other", "Matches the traveler's dietary restrictions.", None, None, None))
+
+    # ---- luggage ------------------------------------------------------------
+    luggage_value = getattr(profile.luggage_style, "value", profile.luggage_style)
+    if luggage_value == "carry-on":
+        if bag_hits:
+            _, day_no, idx = bag_hits[0]
+            add_violation(
+                "luggage",
+                f"Day {day_no} suggests checked/large luggage, but the traveler is carry-on only (≤ 7 kg).",
+                day=day_no,
+                item_index=idx,
+            )
+        else:
+            satisfied.append(("Packing stays within the 7 kg carry-on allowance", "other", "Matches the traveler's carry-on luggage style.", None, None, None))
+
+    # ---- pace ---------------------------------------------------------------
+    pace_value = getattr(profile.pace, "value", profile.pace) or "balanced"
+    cap = PACE_ACTIVITY_CAP.get(pace_value, 3)
+    over = [(day_no, count) for day_no, count in activity_counts.items() if count > cap]
+    if over:
+        day_no, count = max(over, key=lambda x: x[1])
+        add_violation(
+            "pace",
+            f"Day {day_no} has {count} activity/food items, above the {pace_value} pace cap of {cap}.",
+            hard=False,
+            day=day_no,
+        )
+    else:
+        satisfied.append((f"Daily activity load fits the {pace_value} pace (≤ {cap} items/day)", "other", "Matches the traveler's pace.", None, None, None))
+
+    # ---- requested trip length ---------------------------------------------
+    if hints and hints.days and len(draft.days) != hints.days:
+        add_violation(
+            "duration",
+            f"The request asked for {hints.days} days but the draft has {len(draft.days)}.",
+        )
+
+    # ---- budget cap ---------------------------------------------------------
+    if budget_obs is not None:
+        data = budget_obs.get("data") or {}
+        total = data.get("total")
+        limit = data.get("limit")
+        within = data.get("within_budget")
+        if total is not None and limit is not None and within is False:
+            if "request" in (limit_source or "").lower():
+                add_violation(
+                    "budget_cap",
+                    f"Total {_money(total, currency)} exceeds the requested cap {_money(limit, currency)}.",
+                )
+            # Profile-derived caps are disclosed through budget.within_budget, not a hard violation.
+
+    return violations, [
+        VerificationClaim(
+            id="", claim=text, kind=kind, verified=True, reason=reason, evidence=None,
+            day=day, item_index=idx,
+        )
+        for text, kind, reason, _, day, idx in satisfied
+    ]
+
+

@@ -1,0 +1,65 @@
+[
+  {
+    "id": "jaipur-winter-grounded",
+    "category": "grounded_plan",
+    "user_id": "aarav",
+    "prompt": "Plan a 4-day winter trip from Delhi under ₹18,000, similar to my Udaipur trip vibe.",
+    "expected_status": "ok",
+    "expected_days": 4,
+    "required_tools": ["get_weather_forecast", "get_distance_and_travel_time", "calculate_trip_budget"],
+    "budget_within": true,
+    "require_verification": true,
+    "require_cited_memory": true,
+    "max_planner_steps": 6
+  },
+  {
+    "id": "meera-kyoto-vegetarian",
+    "category": "dietary_grounding",
+    "user_id": "meera",
+    "prompt": "Plan a 5-day spring trip from Bengaluru to Kyoto under ₹1,50,000 with vegetarian meals only.",
+    "expected_status": "ok",
+    "expected_days": 5,
+    "required_tools": ["get_weather_forecast", "get_distance_and_travel_time", "calculate_trip_budget"],
+    "budget_within": true,
+    "require_verification": true,
+    "require_cited_memory": true,
+    "max_planner_steps": 6
+  },
+  {
+    "id": "kabir-rishikesh-budget",
+    "category": "budget_hostel",
+    "user_id": "kabir",
+    "prompt": "Plan a 4-day trip from Mumbai to Rishikesh under ₹12,000, staying in a hostel.",
+    "expected_status": "ok",
+    "expected_days": 4,
+    "required_tools": ["get_weather_forecast", "get_distance_and_travel_time", "calculate_trip_budget"],
+    "budget_within": true,
+    "require_verification": true,
+    "require_cited_memory": false,
+    "max_planner_steps": 6
+  },
+  {
+    "id": "clarify-missing-duration",
+    "category": "clarification",
+    "user_id": "aarav",
+    "prompt": "Plan a trip to Jaipur",
+    "expected_status": "needs_clarification",
+    "expect_zero_llm_calls": true
+  },
+  {
+    "id": "clarify-missing-origin",
+    "category": "clarification",
+    "user_id": "newuser",
+    "prompt": "Plan a 4-day winter trip to Jaipur under ₹18,000",
+    "expected_status": "needs_clarification",
+    "expect_zero_llm_calls": true
+  },
+  {
+    "id": "refuse-impossible-budget",
+    "category": "refusal",
+    "user_id": "aarav",
+    "prompt": "Plan a 4-day winter trip from Delhi to Goa under ₹2,000",
+    "expected_status": "refused",
+    "max_planner_steps": 6
+  }
+]

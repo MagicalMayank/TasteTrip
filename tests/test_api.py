@@ -96,3 +96,41 @@ def test_health_profile_and_memory_crud(settings, seeded_store, retriever, tmp_p
         assert client.get("/profile", params={"user_id": "nobody-here"}).status_code == 404
         assert client.delete("/memories/does-not-exist", params={"user_id": "apitest"}).status_code == 404
 
+
+def test_chat_json_records_trace_and_returns_verifier(settings, seeded_store, retriever, tmp_path):
+    from app.trace_store import TraceRecorder
+
+    recorder = TraceRecorder(settings, tmp_path / "traces")
+    client, adapter = _client(
+        settings, seeded_store, retriever,
+        planner_script() + [json.dumps(sample_draft())],
+        tmp_path, recorder=recorder,
+    )
+    with client:
+        # inject mocks? The real HTTP layer has no mocks: patch runner.toolkit execute via adapter is not enough.
+        # Use the scripted tools by monkeypatching the toolkit's execute for weather/distance? Instead the
+        # tool_calls would hit the network. Patch the toolkit execute to use offline mocks.
+        runner = client.app.state.runner_factory()
+        original_execute = runner.toolkit.execute
+
+        async def fake_execute(name, raw_args, *, user_id, now=None, mocks=None):
+            return await original_execute(name, raw_args, user_id=user_id, now=NOW, mocks=STANDARD_MOCKS)
+
+        runner.toolkit.execute = fake_execute  # type: ignore[method-assign]
+
+        r = client.post("/chat", json={"prompt": EXAMPLE_PROMPT, "user_id": "aarav", "today": TODAY.isoformat()})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["status"] == "ok", body.get("error")
+        assert body["itinerary"]["days"] and len(body["itinerary"]["days"]) == 4
+        assert body["verification"]["passed"] is True
+        assert body["verification"]["verified"] == body["verification"]["total"]
+        run_id = body["trace"]["run_id"]
+
+        # trace recorder persisted the run and exposes list + detail endpoints
+        listed = client.get("/traces", params={"user_id": "aarav"}).json()
+        assert any(item["run_id"] == run_id for item in listed)
+        detail = client.get(f"/traces/{run_id}")
+        assert detail.status_code == 200 and detail.json()["result"]["status"] == "ok"
+        assert client.get("/traces/no-such-run").status_code == 404
+

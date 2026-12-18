@@ -511,3 +511,218 @@ def _check_constraints(
     ]
 
 
+# ---------------------------------------------------------------------------
+# public API
+# ---------------------------------------------------------------------------
+def verify_draft(
+    draft: DraftItinerary | Mapping[str, Any],
+    *,
+    observations: Sequence[Mapping[str, Any]] = (),
+    retrieved: Sequence[Mapping[str, Any]] = (),
+    profile: UserProfile,
+    hints: RequestHints | None = None,
+    limit: float | None = None,
+    currency: str = "INR",
+    limit_source: str = "",
+    today: date | None = None,
+    revision_attempts: int = 0,
+) -> VerificationResult:
+    """Verify one draft against tools, memories and the traveler's constraints."""
+    if not isinstance(draft, DraftItinerary):
+        draft = DraftItinerary.model_validate(draft)
+    currency = (currency or (draft.budget.currency if draft.budget else None) or profile.currency or "INR").upper()
+
+    memory_refs = {str(m.get("ref")) for m in retrieved if m.get("ref")}
+    memory_ids = {str(m.get("memory_id")) for m in retrieved if m.get("memory_id")}
+    tool_ids = {str(o.get("id")) for o in observations if o.get("id")}
+    claims = _Claims()
+    notes: list[str] = []
+
+    weather_obs = _observation(observations, "get_weather_forecast")
+    distance_obs = _observation(observations, "get_distance_and_travel_time")
+    budget_obs = _observation(observations, "calculate_trip_budget")
+
+    if weather_obs is not None:
+        _weather_claim(claims, weather_obs, draft)
+    elif any(item.weather_note for day in draft.days for item in day.items):
+        claims.add(
+            "Weather notes in the itinerary",
+            "weather",
+            verified=False,
+            reason="No successful weather observation exists; weather notes could not be grounded.",
+        )
+
+    if distance_obs is not None:
+        _distance_claim(claims, distance_obs, draft)
+    elif draft.origin and draft.destination and draft.origin.strip().lower() != draft.destination.strip().lower():
+        claims.add(
+            f"{draft.origin} → {draft.destination} travel time",
+            "distance",
+            verified=False,
+            reason="No successful distance observation exists; travel time could not be grounded.",
+        )
+
+    _budget_claim(claims, budget_obs, draft, currency)
+
+    # ---- budget arithmetic --------------------------------------------------
+    budget_recomputed: BudgetSummary | None = None
+    budget_matches_tool: bool | None = None
+    if draft.budget is not None:
+        recomputed_total = _sum_categories(draft.budget)
+        budget_recomputed = draft.budget.model_copy(
+            update={"total": recomputed_total, "currency": draft.budget.currency or currency}
+        )
+        if abs(recomputed_total - float(draft.budget.total or 0)) > 0.5:
+            notes.append(
+                f"Draft budget categories sum to {_money(recomputed_total, currency)} but the draft stated "
+                f"{_money(draft.budget.total, currency)}."
+            )
+        if budget_obs is not None:
+            data = budget_obs.get("data") or {}
+            breakdown = data.get("breakdown") or {}
+            diffs = [
+                key
+                for key in ("transport", "stay", "food", "activities", "buffer", "total")
+                if abs(float(getattr(draft.budget, key, 0) or 0) - float(breakdown.get(key, data.get("total", 0) if key == "total" else 0) or 0)) > 0.5
+            ]
+            budget_matches_tool = not diffs
+            if diffs:
+                notes.append(
+                    "Draft budget differed from the deterministic calculator ("
+                    + ", ".join(diffs)
+                    + f"); {budget_obs.get('id')} is authoritative."
+                )
+            else:
+                notes.append(f"All budget totals match calculate_trip_budget ({budget_obs.get('id')}).")
+    elif budget_obs is not None:
+        data = budget_obs.get("data") or {}
+        breakdown = data.get("breakdown") or {}
+        budget_recomputed = BudgetSummary(
+            currency=str(data.get("currency") or currency),
+            transport=float(breakdown.get("transport") or 0),
+            stay=float(breakdown.get("stay") or 0),
+            food=float(breakdown.get("food") or 0),
+            activities=float(breakdown.get("activities") or 0),
+            buffer=float(breakdown.get("buffer") or 0),
+            total=float(data.get("total") or breakdown.get("total") or 0),
+            limit=float(data["limit"]) if data.get("limit") is not None else limit,
+            within_budget=data.get("within_budget"),
+            per_day=float(data["per_day"]) if data.get("per_day") is not None else None,
+            source_ref=f"tool:{budget_obs.get('id')}",
+        )
+        budget_matches_tool = True
+
+    # ---- constraints --------------------------------------------------------
+    violations, satisfied_claims = _check_constraints(
+        draft,
+        profile=profile,
+        hints=hints,
+        budget_obs=budget_obs,
+        limit_source=limit_source,
+        currency=currency,
+    )
+    for claim in satisfied_claims:
+        claim.id = f"V{len(claims.items) + 1}"
+        claims.items.append(claim)
+    for violation in violations:
+        if not violation.hard:
+            continue
+        claims.add(
+            violation.detail,
+            "other",
+            verified=False,
+            reason=f"Hard constraint '{violation.rule}' was violated.",
+            day=violation.day,
+            item_index=violation.item_index,
+        )
+
+    # ---- source-ref grounding ----------------------------------------------
+    unresolved: list[str] = []
+    for day in draft.days:
+        for item in day.items:
+            for ref in item.source_refs:
+                if not _resolve_refs(ref, memory_refs, memory_ids, tool_ids):
+                    unresolved.append(str(ref))
+    if unresolved:
+        notes.append(
+            "Unresolved source reference(s) cited by the draft: "
+            + ", ".join(sorted(set(unresolved))[:6])
+            + ("…" if len(set(unresolved)) > 6 else "")
+            + " (they are dropped in the final itinerary)."
+        )
+
+    # ---- profile cap disclosure --------------------------------------------
+    if budget_obs is not None:
+        data = budget_obs.get("data") or {}
+        total = data.get("total")
+        cap = data.get("limit")
+        if total is not None and cap is not None and data.get("within_budget") is False and "request" not in (limit_source or "").lower():
+            notes.append(
+                f"Total {_money(total, currency)} is above the profile-derived cap {_money(cap, currency)}; "
+                "this is disclosed in the budget badge rather than silently changed."
+            )
+    if limit is not None and budget_obs is None:
+        notes.append(f"Requested budget cap {_money(limit, currency)} could not be verified without calculate_trip_budget.")
+
+    unverified = [c for c in claims.items if not c.verified]
+    hard = [v for v in violations if v.hard]
+    if unverified:
+        notes.append(f"{len(unverified)} claim(s) could not be fully verified and are disclosed as limitations.")
+    if any(not v.hard for v in violations):
+        notes.append(f"{len([v for v in violations if not v.hard])} soft constraint warning(s) recorded.")
+
+    passed = not hard
+    return VerificationResult(
+        verified=len(claims.items) - len(unverified),
+        total=len(claims.items),
+        claims=claims.items,
+        unverified_claims=unverified,
+        constraint_violations=violations,
+        revision_attempted=revision_attempts > 0,
+        revisions_used=revision_attempts,
+        budget_recomputed=budget_recomputed,
+        budget_matches_tool=budget_matches_tool,
+        notes=notes,
+        passed=passed,
+    )
+
+
+# Alias used by callers that prefer an explicit name.
+verify_itinerary = verify_draft
+
+
+def revision_feedback(result: VerificationResult) -> list[str]:
+    """Short, actionable instructions for the one bounded revision attempt."""
+    feedback: list[str] = []
+    for violation in result.hard_violations:
+        prefix = {
+            "early_flights": "Move every flight departure to 09:00 or later",
+            "long_drives": "Replace the long road leg with a train/flight or split it into ≤ 3h hops",
+            "duration": "Match the requested trip length exactly",
+            "budget_cap": "Reduce costs so the total fits the requested budget cap",
+            "dietary": "Replace the conflicting food item with one that respects the dietary restriction",
+            "luggage": "Remove checked/large luggage and keep everything within a 7 kg carry-on",
+        }.get(violation.rule, violation.detail)
+        feedback.append(f"[{violation.rule}] {prefix}. {violation.detail}")
+    for claim in result.unverified_claims:
+        if claim.kind in ("weather", "distance", "budget"):
+            feedback.append(f"Ground the {claim.kind} claim in a tool observation or remove the unsupported numbers.")
+    # Keep the feedback compact; the draft prompt already carries the full context.
+    seen: list[str] = []
+    for item in feedback:
+        if item not in seen:
+            seen.append(item)
+    return seen[:8]
+
+
+def verification_limitations(result: VerificationResult | None) -> list[str]:
+    """Human-readable limitations to merge into the final itinerary."""
+    if result is None:
+        return []
+    out: list[str] = []
+    for claim in result.unverified_claims:
+        out.append(f"Unverified {claim.kind} claim: {claim.claim} — {claim.reason}")
+    for violation in result.constraint_violations:
+        if violation.hard:
+            out.append(f"Constraint violation ({violation.rule}): {violation.detail}")
+    return out

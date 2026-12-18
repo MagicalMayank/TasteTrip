@@ -83,6 +83,101 @@ def test_verifier_passes_grounded_draft_and_verifies_claims():
     assert result.budget_recomputed.total == 16416.0
     assert result.unverified_claims == []
 
+def test_verifier_flags_early_flight_and_builds_revision_feedback():
+    from app.schemas.itinerary import DraftItinerary
+
+    data = sample_draft()
+    data["days"][0]["items"][0].update(
+        {"time": "06:15", "place": "Delhi → Jaipur by IndiGo flight", "description": "Early morning flight.", "category": "transport"}
+    )
+    result = verify_draft(
+        DraftItinerary.model_validate(data),
+        observations=_tool_observations(),
+        retrieved=[],
+        profile=_profile(),
+        hints=_hints(),
+        limit=18000.0,
+        currency="INR",
+        limit_source="request",
+        today=TODAY,
+    )
+    assert not result.passed
+    assert any(v.rule == "early_flights" and v.hard for v in result.constraint_violations)
+    feedback = revision_feedback(result)
+    assert any("early_flights" in f for f in feedback)
+    assert any("09:00" in f for f in feedback)
+
+
+def test_verifier_checks_every_flight_not_just_earliest_transport():
+    from app.schemas.itinerary import DraftItinerary
+
+    data = sample_draft()
+    # Keep the acceptable 08:00 train on day 1, add a 06:00 flight on day 2.
+    data["days"][1]["items"].insert(
+        0,
+        {
+            "time": "06:00", "place": "Jaipur → Udaipur by IndiGo flight",
+            "description": "Early morning flight.", "est_cost": 3000,
+            "travel_time": "1h", "category": "transport", "source_refs": [],
+        },
+    )
+    result = verify_draft(
+        DraftItinerary.model_validate(data),
+        observations=_tool_observations(),
+        retrieved=[],
+        profile=_profile(),
+        hints=_hints(),
+        limit=18000.0,
+        currency="INR",
+        limit_source="request",
+        today=TODAY,
+    )
+    assert any(v.rule == "early_flights" and v.day == 2 for v in result.hard_violations)
+
+
+def test_verifier_flags_dietary_and_luggage_violations():
+    from app.schemas.itinerary import DraftItinerary
+
+    profile = _profile().model_copy(update={"dietary_restrictions": ["vegetarian"], "pace": "relaxed"})
+    data = sample_draft()
+    data["days"][1]["items"][1].update(
+        {"place": "Chicken biryani lunch with a checked bag", "description": "Spicy chicken plate; bring a 20 kg checked bag."}
+    )
+    result = verify_draft(
+        DraftItinerary.model_validate(data),
+        observations=_tool_observations(),
+        retrieved=[],
+        profile=profile,
+        hints=_hints(),
+        limit=18000.0,
+        currency="INR",
+        limit_source="request",
+        today=TODAY,
+    )
+    rules = {v.rule for v in result.constraint_violations}
+    assert "dietary" in rules
+    assert "luggage" in rules
+
+
+def test_verifier_flags_request_budget_overrun_as_hard_violation():
+    from app.schemas.itinerary import DraftItinerary
+
+    obs = _tool_observations()
+    obs[2]["data"]["within_budget"] = False
+    obs[2]["data"]["limit"] = 10000.0
+    result = verify_draft(
+        DraftItinerary.model_validate(sample_draft()),
+        observations=obs,
+        retrieved=[],
+        profile=_profile(),
+        hints=None,
+        limit=10000.0,
+        currency="INR",
+        limit_source="request: ₹10,000",
+        today=TODAY,
+    )
+    assert any(v.rule == "budget_cap" and v.hard for v in result.constraint_violations)
+
 def test_verifier_marks_ungrounded_weather_when_tool_failed():
     from app.schemas.itinerary import DraftItinerary
 

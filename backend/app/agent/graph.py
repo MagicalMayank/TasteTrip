@@ -927,6 +927,11 @@ class TripGraph:
         try:
             itinerary, extra_limits, _ = self._finalize(state)
             merged = _dedupe(limitations + list(itinerary.limitations) + extra_limits)
+            if state.get("verification"):
+                from app.schemas.verification import VerificationResult
+
+                verification = VerificationResult.model_validate(state["verification"])
+                merged = _dedupe(merged + verification_limitations(verification))
             itinerary.limitations = merged
         except Exception as exc:  # defensive: never let finalisation crash the run
             err = f"Failed to finalise the itinerary: {type(exc).__name__}: {exc}"

@@ -662,7 +662,7 @@ class TripGraph:
         verb = "Revised" if revision else "Drafted"
         label = f"{verb} {len(draft_obj.days)}-day itinerary ({n_items} items)"
         steps = self._step(
-            state, "draft", label, detail=draft_obj.title, started=started, latency_ms=total_ms,
+            state, "revise" if revision else "draft", label, detail=draft_obj.title, started=started, latency_ms=total_ms,
             data={"repairs": repairs, "title": draft_obj.title, "days": len(draft_obj.days), "items": n_items, "revision": revision},
         )
         return {

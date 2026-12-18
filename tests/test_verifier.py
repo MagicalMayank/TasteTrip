@@ -59,6 +59,7 @@ def _hints():
     return extract_request_hints(EXAMPLE_PROMPT, _profile(), TODAY)
 
 
+# ---------------------------------------------------------------- verifier unit
 def test_verifier_passes_grounded_draft_and_verifies_claims():
     from app.schemas.itinerary import DraftItinerary
 
@@ -82,6 +83,7 @@ def test_verifier_passes_grounded_draft_and_verifies_claims():
     assert result.budget_recomputed is not None
     assert result.budget_recomputed.total == 16416.0
     assert result.unverified_claims == []
+
 
 def test_verifier_flags_early_flight_and_builds_revision_feedback():
     from app.schemas.itinerary import DraftItinerary
@@ -178,6 +180,7 @@ def test_verifier_flags_request_budget_overrun_as_hard_violation():
     )
     assert any(v.rule == "budget_cap" and v.hard for v in result.constraint_violations)
 
+
 def test_verifier_marks_ungrounded_weather_when_tool_failed():
     from app.schemas.itinerary import DraftItinerary
 
@@ -195,4 +198,51 @@ def test_verifier_marks_ungrounded_weather_when_tool_failed():
     assert any(c.kind == "budget" and not c.verified for c in result.unverified_claims)
     # Unverified claims are disclosed, not silently removed.
     assert result.unverified_claims
+
+
+# ------------------------------------------------------- revision loop (graph)
+async def test_verifier_triggers_one_bounded_revision(settings, seeded_store, retriever):
+    bad = sample_draft()
+    bad["days"][0]["items"][0].update(
+        {"time": "06:15", "place": "Delhi → Jaipur by IndiGo flight", "description": "Early morning flight.", "category": "transport"}
+    )
+    adapter = ScriptedAdapter(planner_script() + [json.dumps(bad), json.dumps(sample_draft())])
+    toolkit = AgentToolkit(settings, store=seeded_store, retriever=retriever)
+    runner = AgentRunner(settings, adapter=adapter, toolkit=toolkit)
+    result = await runner.run(EXAMPLE_PROMPT, "aarav", mocks=STANDARD_MOCKS, today=TODAY, now=NOW)
+
+    assert result.status == "ok", result.error
+    tr = result.trace
+    assert tr.llm_calls == 6  # 4 planner + initial draft + 1 revision
+    kinds = [s.kind for s in tr.steps]
+    assert kinds.count("verify") == 2
+    assert "revise" in kinds
+    v = result.verification
+    assert v is not None
+    assert v.revision_attempted is True and v.revisions_used == 1
+    assert v.passed is True and not v.hard_violations
+    # the revision prompt carried the actionable feedback
+    revision_prompt = adapter.calls[-1]["messages"][1]["content"]
+    assert "REVISION REQUIRED" in revision_prompt
+    assert "early_flights" in revision_prompt or "09:00" in revision_prompt
+    # final itinerary has the fixed departure
+    assert result.itinerary.days[0].items[0].time == "08:00" or result.itinerary.days[0].items[0].place != "Delhi → Jaipur by IndiGo flight"
+
+
+async def test_verifier_never_revises_more_than_once(settings, seeded_store, retriever):
+    bad = sample_draft()
+    bad["days"][0]["items"][0].update(
+        {"time": "05:00", "place": "Delhi → Jaipur by IndiGo flight", "description": "Early morning flight.", "category": "transport"}
+    )
+    adapter = ScriptedAdapter(planner_script() + [json.dumps(bad), json.dumps(bad)])
+    toolkit = AgentToolkit(settings, store=seeded_store, retriever=retriever)
+    runner = AgentRunner(settings, adapter=adapter, toolkit=toolkit)
+    result = await runner.run(EXAMPLE_PROMPT, "aarav", mocks=STANDARD_MOCKS, today=TODAY, now=NOW)
+
+    assert result.status == "ok", result.error
+    assert len(adapter.calls) == 6  # only one revision attempt
+    assert result.verification is not None
+    assert result.verification.revisions_used == 1
+    assert result.verification.hard_violations
+    assert any("Constraint violation (early_flights)" in x for x in result.itinerary.limitations)
 

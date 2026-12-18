@@ -24,6 +24,7 @@ from app.agent.prompts import (
     repair_message,
 )
 from app.agent.state import AgentState
+from app.agent.verifier import revision_feedback, verification_limitations, verify_draft
 from app.config import Settings
 from app.schemas.itinerary import BudgetSummary, DraftItinerary, Itinerary, MemoryUse
 from app.schemas.memory import MemoryConflict, RetrievedMemory
@@ -685,8 +686,63 @@ class TripGraph:
 
     # ---------------------------------------------------------------- verify
     async def verify(self, state: AgentState) -> dict[str, Any]:
-        """Verifier pass (filled in during Phase 3). Phase 2 passes the draft through."""
-        return {"verification": None, "next_route": "respond", "revision_feedback": []}
+        """Deterministic verifier pass: grounding + hard constraints + revision feedback."""
+        started = utcnow()
+        t0 = time.perf_counter()
+        settings = self.ctx.settings
+        draft = DraftItinerary.model_validate(state["draft"])
+        attempts = int(state.get("revision_attempts") or 0)
+
+        result = verify_draft(
+            draft,
+            observations=list(state.get("observations") or []),
+            retrieved=list(state.get("retrieved") or []),
+            profile=self.ctx.profile,
+            hints=self.ctx.hints,
+            limit=self.ctx.limit,
+            currency=self.ctx.currency,
+            limit_source=self.ctx.limit_source,
+            today=self.ctx.today,
+            revision_attempts=attempts,
+        )
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        feedback = revision_feedback(result)
+        hard = result.hard_violations
+        can_revise = bool(hard) and attempts < int(settings.max_revisions)
+
+        data = {
+            "passed": result.passed,
+            "verified": result.verified,
+            "total": result.total,
+            "unverified": len(result.unverified_claims),
+            "violations": len(result.constraint_violations),
+            "hard_violations": len(hard),
+            "budget_matches_tool": result.budget_matches_tool,
+            "revisions_used": result.revisions_used,
+            "notes": result.notes,
+        }
+
+        if can_revise:
+            label = f"Verification found {len(hard)} hard issue(s): revising"
+            detail = "; ".join(v.detail for v in hard)[:300]
+            steps = self._step(state, "verify", label, detail=detail, started=started, latency_ms=latency_ms, data=data)
+            return {
+                "verification": result.model_dump(mode="json"),
+                "next_route": "draft",
+                "revision_feedback": feedback,
+                "previous_draft": state.get("draft"),
+                "trace_steps": steps,
+            }
+
+        label = f"Verified: {result.verified}/{result.total} claims · {len(result.constraint_violations)} constraint violations"
+        detail = "; ".join(result.notes)[:300] or ("All checks passed." if result.passed else "Verification completed with findings.")
+        steps = self._step(state, "verify", label, detail=detail, started=started, latency_ms=latency_ms, data=data)
+        return {
+            "verification": result.model_dump(mode="json"),
+            "next_route": "respond",
+            "revision_feedback": [],
+            "trace_steps": steps,
+        }
 
     def route_after_verify(self, state: AgentState) -> str:
         if state.get("next_route") == "draft" and int(state.get("revision_attempts") or 0) < int(self.ctx.settings.max_revisions):

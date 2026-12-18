@@ -134,3 +134,47 @@ def test_chat_json_records_trace_and_returns_verifier(settings, seeded_store, re
         assert detail.status_code == 200 and detail.json()["result"]["status"] == "ok"
         assert client.get("/traces/no-such-run").status_code == 404
 
+
+def test_chat_sse_stream_emits_run_events(settings, seeded_store, retriever, tmp_path):
+    from app.trace_store import TraceRecorder
+
+    recorder = TraceRecorder(settings, tmp_path / "traces")
+    client, adapter = _client(
+        settings, seeded_store, retriever,
+        planner_script() + [json.dumps(sample_draft())],
+        tmp_path, recorder=recorder,
+    )
+    with client:
+        runner = client.app.state.runner_factory()
+        original_execute = runner.toolkit.execute
+
+        async def fake_execute(name, raw_args, *, user_id, now=None, mocks=None):
+            return await original_execute(name, raw_args, user_id=user_id, now=NOW, mocks=STANDARD_MOCKS)
+
+        runner.toolkit.execute = fake_execute  # type: ignore[method-assign]
+
+        r = client.post(
+            "/chat",
+            json={"prompt": EXAMPLE_PROMPT, "user_id": "aarav", "today": TODAY.isoformat(), "stream": True},
+            headers={"Accept": "text/event-stream"},
+        )
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("text/event-stream")
+        events = []
+        for chunk in r.text.split("\n\n"):
+            if chunk.startswith("data:"):
+                payload = chunk[len("data:"):].strip()
+                if payload and payload != "[DONE]":
+                    events.append(json.loads(payload))
+        types = [e["type"] for e in events]
+        assert types[0] == "run_start"
+        assert "step" in types and "tool_result" in types
+        assert types[-1] == "final"
+        assert events[-1]["result"]["status"] == "ok"
+        assert recorder.list(user_id="aarav")
+
+
+def test_chat_rejects_empty_prompt(settings, seeded_store, retriever, tmp_path):
+    client, _ = _client(settings, seeded_store, retriever, [], tmp_path)
+    with client:
+        assert client.post("/chat", json={"prompt": "", "user_id": "aarav"}).status_code == 422

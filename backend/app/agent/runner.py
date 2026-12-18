@@ -80,7 +80,7 @@ class AgentRunner:
             profile = self.toolkit.store.get_profile(user_id)
         if profile is None:
             profile = make_blank_profile(user_id)
-            self.toolkit.store.ensure_user(profile)
+            self.toolkit.store.ensure_user(user_id, profile=profile)
 
         hints = extract_request_hints(prompt, profile, today)
         limit, limit_source = effective_budget_limit(hints, profile, hints.days)

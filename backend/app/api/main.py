@@ -151,6 +151,91 @@ def create_app(
             "rate_limit_per_minute": settings.rate_limit_per_minute,
         }
 
+    # ---------------------------------------------------------------- chat
+    async def _execute_chat(
+        body: ChatRequest,
+        sink: Callable[[dict[str, Any]], None],
+    ) -> AgentResult:
+        user_id = _uid(body.user_id)
+        prompt = (body.prompt or "").strip()
+        if not prompt:
+            raise ValueError("prompt must not be empty")
+        runner, owns = await get_runner(body.model)
+        try:
+            return await runner.run(prompt, user_id, today=body.today, event_sink=sink)
+        finally:
+            if owns:
+                await runner.aclose()
+
+    @app.post("/chat")
+    async def chat(body: ChatRequest, request: Request):
+        accepts = (request.headers.get("accept") or "").lower()
+        wants_stream = body.stream is True or ("text/event-stream" in accepts and body.stream is not False)
+
+        if not wants_stream:
+            try:
+                result = await _execute_chat(body, lambda event: None)
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+            except Exception as exc:  # never leak a raw 500 for an agent failure
+                raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
+            try:
+                recorder.record(result)
+            except Exception:
+                pass
+            return result.model_dump(mode="json")
+
+        async def event_stream() -> AsyncIterator[str]:
+            queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+            def sink(event: dict[str, Any]) -> None:
+                if event.get("type") == "final":
+                    try:
+                        recorder.record(event["result"])
+                    except Exception:
+                        pass
+                queue.put_nowait(event)
+
+            task = asyncio.create_task(_execute_chat(body, sink))
+            final_seen = False
+            try:
+                while True:
+                    if task.done() and queue.empty():
+                        break
+                    try:
+                        event = await asyncio.wait_for(queue.get(), timeout=0.2)
+                    except asyncio.TimeoutError:
+                        continue
+                    yield _sse(event)
+                    if event.get("type") == "final":
+                        final_seen = True
+                        break
+                if final_seen:
+                    await task
+                else:
+                    exc = task.exception() if task.done() and not task.cancelled() else None
+                    message = f"{type(exc).__name__}: {exc}" if exc else "The agent run ended without a result."
+                    yield _sse({"type": "error", "error": message})
+                    if not task.done():
+                        task.cancel()
+            except asyncio.CancelledError:
+                task.cancel()
+                raise
+            finally:
+                if not task.done():
+                    task.cancel()
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     return app
 
 

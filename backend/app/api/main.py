@@ -319,6 +319,70 @@ def create_app(
         deleted = store.delete_memory(memory_id)
         return {"deleted": bool(deleted), "memory_id": memory_id}
 
+    @app.get("/export")
+    async def export_user(user_id: str | None = Query(default=None)) -> dict[str, Any]:
+        store = await get_store()
+        uid = _uid(user_id)
+        data = store.export_user(uid)
+        if data.get("profile") is None:
+            raise HTTPException(status_code=404, detail=f"No profile for user '{uid}'.")
+        return data
+
+    @app.delete("/delete-all")
+    async def delete_all(user_id: str | None = Query(default=None)) -> dict[str, Any]:
+        store = await get_store()
+        uid = _uid(user_id)
+        deleted = store.delete_all(uid)
+        blank = make_blank_profile(uid)
+        saved = store.save_profile(blank)
+        traces_deleted = recorder.delete_user(uid)
+        return {
+            "user_id": uid,
+            "deleted_memories": int(deleted),
+            "deleted_traces": int(traces_deleted),
+            "profile": saved.model_dump(mode="json"),
+        }
+
+    # -------------------------------------------------------------- traces
+    @app.get("/traces")
+    async def list_traces(
+        user_id: str | None = Query(default=None),
+        status_filter: str | None = Query(default=None, alias="status"),
+        limit: int = Query(default=50, ge=1, le=500),
+    ) -> list[dict[str, Any]]:
+        return recorder.list(user_id=user_id, status=status_filter, limit=limit)
+
+    @app.get("/traces/{run_id}")
+    async def get_trace(run_id: str) -> dict[str, Any]:
+        record = recorder.get(run_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Trace '{run_id}' not found.")
+        return record
+
+    @app.delete("/traces/{run_id}")
+    async def delete_trace(run_id: str) -> dict[str, Any]:
+        deleted = recorder.delete(run_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Trace '{run_id}' not found.")
+        return {"deleted": True, "run_id": run_id}
+
+    # ----------------------------------------------------------- memory debug
+    @app.get("/memories/retrieve")
+    async def retrieve_memories(
+        q: str = Query(min_length=1),
+        user_id: str | None = Query(default=None),
+        top_k: int = Query(default=4, ge=1, le=6),
+    ) -> dict[str, Any]:
+        runner, _ = await get_runner()
+        uid = _uid(user_id)
+        hits = runner.toolkit.retriever.retrieve(uid, q, top_k=top_k)
+        resolved, conflicts = resolve_memory_conflicts(hits, profile=runner.toolkit.store.get_profile(uid), max_items=top_k)
+        return {
+            "query": q,
+            "results": [h.model_dump(mode="json") for h in resolved],
+            "conflicts": [c.model_dump(mode="json") for c in conflicts],
+        }
+
     return app
 
 

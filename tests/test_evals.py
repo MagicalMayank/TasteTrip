@@ -28,3 +28,17 @@ def test_score_case_checks_status_and_structure():
     assert scored["case_id"] == case.id and scored["passed"] is False
     assert any(c["name"] == "status" and not c["ok"] for c in scored["checks"])
 
+
+async def test_offline_suite_runs_all_cases_and_aggregates(settings):
+    cases = load_cases()
+    report = await run_suite(["offline"], cases_path=None, settings=settings, offline=True)
+    assert report["offline"] is True and report["cases"] == len(cases)
+    assert len(report["rows"]) == len(cases)
+    summary = report["summary"]["offline:offline"]
+    assert summary["total"] == len(cases)
+    # All offline scripted cases should satisfy the deterministic checks.
+    failed = [(r["case_id"], [c["name"] for c in r["checks"] if not c["ok"]]) for r in report["rows"] if not r["passed"]]
+    assert not failed, failed
+    assert summary["passed"] == len(cases)
+    agg = aggregate(report["rows"])
+    assert agg["offline:offline"]["pass_rate"] == 1.0

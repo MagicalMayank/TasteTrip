@@ -236,6 +236,89 @@ def create_app(
             },
         )
 
+    # ------------------------------------------------------------- profile
+    @app.get("/profile")
+    async def get_profile(user_id: str | None = Query(default=None)) -> dict[str, Any]:
+        store = await get_store()
+        profile = store.get_profile(_uid(user_id))
+        if profile is None:
+            raise HTTPException(status_code=404, detail=f"No profile for user '{_uid(user_id)}'.")
+        return profile.model_dump(mode="json")
+
+    @app.put("/profile")
+    async def put_profile(body: UserProfile, user_id: str | None = Query(default=None)) -> dict[str, Any]:
+        store = await get_store()
+        uid = _uid(user_id or body.user_id)
+        profile = body.model_copy(update={"user_id": uid})
+        saved = store.save_profile(profile)
+        return saved.model_dump(mode="json")
+
+    @app.get("/users")
+    async def list_users() -> list[dict[str, Any]]:
+        store = await get_store()
+        return store.list_users()
+
+    # ------------------------------------------------------------ memories
+    @app.get("/memories")
+    async def list_memories(
+        user_id: str | None = Query(default=None),
+        doc_type: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        include_inactive: bool = Query(default=True),
+    ) -> list[dict[str, Any]]:
+        store = await get_store()
+        uid = _uid(user_id)
+        wanted_type: str | None = None
+        if doc_type and doc_type != "all":
+            try:
+                wanted_type = MemoryType(doc_type).value
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=f"Invalid doc_type '{doc_type}'.") from exc
+        memories = store.list_memories(uid, include_inactive=include_inactive)
+        if wanted_type:
+            memories = [m for m in memories if m.doc_type.value == wanted_type]
+        if q and q.strip():
+            terms = [t for t in q.lower().split() if t]
+            def haystack(m) -> str:
+                return f"{m.title} {m.text} {json.dumps(m.metadata, ensure_ascii=False)}".lower()
+            memories = [m for m in memories if any(t in haystack(m) for t in terms)]
+        return [m.to_public() for m in memories]
+
+    @app.post("/memories", status_code=status.HTTP_201_CREATED)
+    async def create_memory(body: MemoryCreate, user_id: str | None = Query(default=None)) -> dict[str, Any]:
+        store = await get_store()
+        uid = _uid(user_id)
+        store.ensure_user(uid)
+        memory = store.add_memory(body, uid)
+        return memory.to_public()
+
+    @app.put("/memories/{memory_id}")
+    async def update_memory(
+        memory_id: str,
+        body: MemoryUpdate,
+        user_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        store = await get_store()
+        existing = store.get_memory(memory_id)
+        if existing is None or (user_id and existing.user_id != user_id):
+            raise HTTPException(status_code=404, detail=f"Memory '{memory_id}' not found.")
+        try:
+            updated = store.update_memory(memory_id, body)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:  # validation of edited metadata
+            raise HTTPException(status_code=422, detail=f"{type(exc).__name__}: {exc}") from exc
+        return updated.to_public()
+
+    @app.delete("/memories/{memory_id}")
+    async def delete_memory(memory_id: str, user_id: str | None = Query(default=None)) -> dict[str, Any]:
+        store = await get_store()
+        existing = store.get_memory(memory_id)
+        if existing is None or (user_id and existing.user_id != user_id):
+            raise HTTPException(status_code=404, detail=f"Memory '{memory_id}' not found.")
+        deleted = store.delete_memory(memory_id)
+        return {"deleted": bool(deleted), "memory_id": memory_id}
+
     return app
 
 

@@ -20,7 +20,7 @@ TasteTrip is designed to fail visibly and disclose uncertainty rather than silen
 
 ## 4. Local 7B Model Constraints
 
-- Small 7B models (`qwen2.5:7b`) can occasionally omit required fields, emit invalid tool arguments, or mis-sum categories on the first draft.
+- Small 7B models (`qwen2.5:7b`, or the local `qwen2.5-coder:7b` stored in `D:\OllamaModels` and selected via `.env`) can occasionally omit required fields, emit invalid tool arguments, or mis-sum categories on the first draft.
 - TasteTrip mitigates this with Pydantic argument validation, planner nudges, 1 JSON repair pass, and deterministic budget overwriting—yet complex multi-city open-ended requests may still hit the 6-step cap or return a structured error if the local Ollama server is overloaded.
 
 ## 5. Memory & Retrieval Assumptions
@@ -31,4 +31,6 @@ TasteTrip is designed to fail visibly and disclose uncertainty rather than silen
 ## 6. Deployment & Scope Notes (Demo vs. Local Mode)
 
 - **Vercel Deployment (`NEXT_PUBLIC_MODE=demo`)**: Designed as a zero-backend static/SSR showcase. It replays 6 curated traces and persists Memory/Profile edits locally in `localStorage`.
-- **Skipped Backend Phases (3, 4, 5)**: Per project scope, the advanced Phase 3 verifier pass, Phase 4 multi-model eval harness, and Phase 5 FastAPI server/trace recorder were skipped in this workspace. The frontend includes a full SSE/REST Live Mode client wired to the expected `/chat`, `/profile`, `/memories`, `/export`, and `/delete-all` contract so a FastAPI server can be attached without frontend changes.
+- **Live Backend (`backend/app/api/main.py`)**: FastAPI serves the frontend's full Live Mode contract: `/health`, `/chat` (JSON or SSE: `run_start`, `step`, `tool_result`, `final`), `/profile`, `/memories`, `/export`, and `/delete-all`. Every chat run is also persisted by `TraceRecorder` (`backend/app/trace_store.py`) under `backend/data/traces/` and exposed via `/traces`.
+- **Deterministic Verifier Scope**: `backend/app/agent/verifier.py` verifies claim grounding (tool-backed weather/distance/budget), memory/tool citations, and hard profile constraints (early flights, long road drives, dietary restrictions, luggage style, dislikes, requested trip length) without an extra LLM call. Hard violations trigger at most one bounded revision; soft findings (pace cap, crowd timing, profile-derived budget overruns) and unverified claims are disclosed as warnings/limitations. The checks are rule- and keyword-based, so subtle constraint breaches can still pass unnoticed.
+- **Evaluation Harness Scope**: `evals/run_evals.py` runs a 6-case scenario dataset with deterministic structural checks against multiple models. `--offline` uses scripted LLM replies and mocked tools for a zero-cost smoke test; live comparison runs require Ollama or hosted provider keys. Pass rates reflect this small sample and are not a guarantee of open-ended planning quality.

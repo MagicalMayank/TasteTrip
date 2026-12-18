@@ -77,3 +77,61 @@ class TraceRecorder:
     def get_result(self, run_id: str) -> dict[str, Any] | None:
         record = self.get(run_id)
         return record.get("result") if record else None
+
+    def list(
+        self,
+        *,
+        user_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Return lightweight metadata records, newest first."""
+        items: list[dict[str, Any]] = []
+        with self._lock:
+            paths = sorted(self.directory.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for path in paths:
+                if path.name.endswith(".tmp"):
+                    continue
+                try:
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if user_id and record.get("user_id") != user_id:
+                    continue
+                if status and record.get("status") != status:
+                    continue
+                items.append(
+                    {
+                        "run_id": record.get("run_id"),
+                        "recorded_at": record.get("recorded_at"),
+                        "created_at": record.get("created_at"),
+                        "status": record.get("status"),
+                        "user_id": record.get("user_id"),
+                        "model": record.get("model"),
+                        "prompt": record.get("prompt"),
+                        "latency_ms": record.get("latency_ms", 0.0),
+                        "has_itinerary": bool((record.get("result") or {}).get("itinerary")),
+                    }
+                )
+                if limit and len(items) >= int(limit):
+                    break
+        return items
+
+    def delete(self, run_id: str) -> bool:
+        try:
+            path = self._path(run_id)
+        except ValueError:
+            return False
+        with self._lock:
+            if path.exists():
+                path.unlink()
+                return True
+            return False
+
+    def delete_user(self, user_id: str) -> int:
+        """Delete all recorded traces belonging to one traveler."""
+        removed = 0
+        for item in self.list(user_id=user_id, limit=0):
+            if item.get("run_id") and self.delete(str(item["run_id"])):
+                removed += 1
+        return removed

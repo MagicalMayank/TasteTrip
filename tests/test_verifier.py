@@ -246,3 +246,63 @@ async def test_verifier_never_revises_more_than_once(settings, seeded_store, ret
     assert result.verification.hard_violations
     assert any("Constraint violation (early_flights)" in x for x in result.itinerary.limitations)
 
+
+# --------------------------------------------------- memory conflict resolution
+def _memory(memory_id: str, *, text: str, date: str, title: str, doc_type: MemoryType = MemoryType.reflection,
+            metadata: dict | None = None, score: float = 0.8) -> RetrievedMemory:
+    return RetrievedMemory(
+        memory_id=memory_id, chunk_id=f"{memory_id}::c0", user_id="u1", doc_type=doc_type,
+        title=title, text=text, date=datetime.fromisoformat(date).replace(tzinfo=timezone.utc),
+        metadata=metadata or {"destination": "Goa", "sentiment": "positive"},
+        similarity=score, recency=0.5, score=score, rank=1,
+    )
+
+
+def test_newer_memory_wins_conflict_and_older_is_removed():
+    old = _memory(
+        "old-goa", title="Post-trip reflection: Goa", text="Loved the beaches and cafes.",
+        date="2024-11-12", metadata={"destination": "Goa", "sentiment": "positive"}, score=0.9,
+    )
+    new = _memory(
+        "new-goa", title="Post-trip reflection: Goa", text="Hated the crowds; avoid Goa in peak season.",
+        date="2025-12-01", metadata={"destination": "Goa", "sentiment": "negative"}, score=0.6,
+    )
+    resolved, conflicts = resolve_memory_conflicts([old, new], max_items=6)
+    assert [m.memory_id for m in resolved] == ["new-goa"]
+    assert len(conflicts) == 1
+    c = conflicts[0]
+    assert c.older_memory_id == "old-goa" and c.newer_memory_id == "new-goa"
+    assert c.used_memory_id == "new-goa"
+    assert c.newer_stance == "negative" and c.older_stance == "positive"
+    assert "newer" in c.resolution.lower()
+
+
+def test_same_sentiment_memories_do_not_conflict():
+    a = _memory("a", title="Cafe A", text="Great coffee.", date="2024-01-01",
+                doc_type=MemoryType.saved_place, metadata={"city": "Udaipur", "category": "cafe", "sentiment": "positive"})
+    b = _memory("b", title="Cafe B", text="Excellent cake.", date="2025-01-01",
+                doc_type=MemoryType.saved_place, metadata={"city": "Udaipur", "category": "cafe", "sentiment": "positive"})
+    resolved, conflicts = resolve_memory_conflicts([a, b], max_items=6)
+    assert conflicts == []
+    assert len(resolved) == 2
+
+
+def test_different_saved_places_in_same_city_do_not_conflict():
+    a = _memory("cafe-a", title="Cafe A", text="Loved the coffee.", date="2024-01-01",
+                doc_type=MemoryType.saved_place, metadata={"city": "Udaipur", "category": "cafe", "sentiment": "positive"})
+    b = _memory("cafe-b", title="Cafe B", text="Hated the service; avoid.", date="2025-01-01",
+                doc_type=MemoryType.saved_place, metadata={"city": "Udaipur", "category": "cafe", "sentiment": "negative"})
+    resolved, conflicts = resolve_memory_conflicts([a, b], max_items=6)
+    assert conflicts == []
+    assert {m.memory_id for m in resolved} == {"cafe-a", "cafe-b"}
+
+
+def test_conflict_resolution_still_dedupes_and_caps():
+    hits = [
+        _memory("m1", title="Same memory", text="Loved it.", date="2024-01-01", metadata={"destination": "X", "sentiment": "positive"}),
+        _memory("m1", title="Same memory", text="Loved it.", date="2024-01-01", metadata={"destination": "X", "sentiment": "positive"}),
+    ]
+    hits[1].chunk_id = "m1::c1"
+    resolved, conflicts = resolve_memory_conflicts(hits, max_items=1)
+    assert len(resolved) == 1 and resolved[0].chunk_id.endswith("::c0")
+    assert conflicts == []

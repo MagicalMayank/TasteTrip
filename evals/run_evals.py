@@ -330,3 +330,170 @@ def _offline_responses(case: EvalCase) -> list[str]:
         json.dumps(_offline_draft(case)),
     ]
 
+
+# ---------------------------------------------------------------------------
+# execution
+# ---------------------------------------------------------------------------
+async def run_case(
+    case: EvalCase,
+    runner: AgentRunner,
+    *,
+    today: date,
+    now: datetime,
+    offline: bool = False,
+    model_label: str | None = None,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    result = await runner.run(
+        case.prompt,
+        case.user_id,
+        today=today,
+        now=now,
+        mocks=_STANDARD_MOCKS if offline else None,
+    )
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    scored = score_case(case, result)
+    scored["model"] = model_label or getattr(runner, "model_name", "unknown")
+    scored["elapsed_ms"] = elapsed_ms
+    scored["status"] = result.status
+    scored["error"] = result.error
+    return scored
+
+
+async def run_cases_with_runner(
+    runner: AgentRunner,
+    cases: Sequence[EvalCase],
+    *,
+    model_label: str | None = None,
+    offline: bool = False,
+    today: date | None = None,
+    now: datetime | None = None,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    now = now or datetime.now(timezone.utc)
+    today = today or now.date()
+    rows: list[dict[str, Any]] = []
+    for case in cases[:limit] if limit else cases:
+        rows.append(await run_case(case, runner, today=today, now=now, offline=offline, model_label=model_label))
+    return rows
+
+
+async def run_suite(
+    models: Sequence[str],
+    *,
+    cases_path: Path | str | None = None,
+    settings: Settings | None = None,
+    offline: bool = False,
+    today: date | None = None,
+    now: datetime | None = None,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    cases = load_cases(cases_path)
+    settings = settings or get_settings()
+    rows: list[dict[str, Any]] = []
+    for spec in models:
+        if offline:
+            adapter = OfflineAdapter([])
+            # Run cases sequentially, swapping the scripted replies per case.
+            runner = AgentRunner(settings, adapter=adapter)
+            try:
+                if not runner.toolkit.store.list_users():
+                    from app.memory.ingest import seed_database
+
+                    seed_database(reset=False, settings=settings, store=runner.toolkit.store)
+                for case in cases[:limit] if limit else cases:
+                    adapter._responses = _offline_responses(case)
+                    adapter.calls = 0
+                    row = await run_case(case, runner, today=today or datetime.now(timezone.utc).date(), now=now or datetime.now(timezone.utc), offline=True, model_label=f"offline:{spec}")
+                    rows.append(row)
+            finally:
+                await runner.aclose()
+        else:
+            runner = AgentRunner(settings, model=spec)
+            try:
+                rows.extend(
+                    await run_cases_with_runner(
+                        runner, cases, model_label=spec, offline=False, today=today, now=now, limit=limit,
+                    )
+                )
+            finally:
+                await runner.aclose()
+    report = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "offline": offline,
+        "models": list(models),
+        "cases": len(cases),
+        "summary": aggregate(rows),
+        "rows": rows,
+    }
+    return report
+
+
+def write_report(report: dict[str, Any], out_dir: Path | str = DEFAULT_OUT_DIR) -> tuple[Path, Path]:
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    json_path = out / f"eval-report-{stamp}.json"
+    json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+
+    lines = [
+        "# TasteTrip Evaluation Report",
+        "",
+        f"Generated: {report['generated_at']}  ",
+        f"Offline: {report['offline']}  ",
+        f"Cases: {report['cases']}",
+        "",
+        "| Model | Passed | Total | Pass rate | Avg latency (ms) | Avg tokens |",
+        "|---|---|---|---|---|---|",
+    ]
+    for model, s in report["summary"].items():
+        lines.append(
+            f"| {model} | {s['passed']} | {s['total']} | {s['pass_rate'] * 100:.1f}% | {s['avg_latency_ms']:.0f} | {s['avg_tokens']:.0f} |"
+        )
+    lines.append("")
+    for model, s in report["summary"].items():
+        lines.append(f"## {model}")
+        lines.append("")
+        for case in s["cases"]:
+            icon = "PASS" if case["passed"] else "FAIL"
+            failed = [c["name"] for c in case["checks"] if not c["ok"]]
+            lines.append(f"- **{icon}** `{case['case_id']}`" + (f" — failed: {', '.join(failed)}" if failed else ""))
+        lines.append("")
+    md_path = out / f"eval-report-{stamp}.md"
+    md_path.write_text("\n".join(lines), encoding="utf-8")
+    return json_path, md_path
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="evals", description="TasteTrip multi-model evaluation harness")
+    parser.add_argument("--models", default=None, help="Comma-separated model specs (default: TASTETRIP_MODEL)")
+    parser.add_argument("--cases", default=str(DEFAULT_CASES), help="Path to cases JSON")
+    parser.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR), help="Where JSON/Markdown reports are written")
+    parser.add_argument("--offline", action="store_true", help="Use scripted LLM + mocked tools (no network/LLM cost)")
+    parser.add_argument("--limit", type=int, default=None, help="Run only the first N cases")
+    parser.add_argument("--today", default=None, help="Override today's date (YYYY-MM-DD)")
+    args = parser.parse_args(argv)
+
+    settings = get_settings()
+    if args.offline:
+        # Offline smoke runs need the seed personas to retrieve memories against.
+        from app.memory.store import TravelMemoryStore
+
+        if not TravelMemoryStore(settings).list_users():
+            from app.memory.ingest import seed_database
+
+            seed_database(reset=False, settings=settings)
+    models = [m.strip() for m in (args.models or settings.model).split(",") if m.strip()]
+    today = date.fromisoformat(args.today) if args.today else None
+    report = asyncio.run(run_suite(models, cases_path=args.cases, settings=settings, offline=args.offline, today=today, limit=args.limit))
+    json_path, md_path = write_report(report, args.out_dir)
+    for model, s in report["summary"].items():
+        print(f"{model}: {s['passed']}/{s['total']} cases passed ({s['pass_rate'] * 100:.0f}%), avg {s['avg_latency_ms']:.0f} ms")
+    print(f"Report: {json_path}")
+    print(f"Summary: {md_path}")
+    all_passed = all(row["passed"] for row in report["rows"])
+    return 0 if all_passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
